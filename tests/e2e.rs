@@ -1550,7 +1550,6 @@ async fn test_drawio_publish(config: fn(&ConfluenceSimulator, &TempDir) -> E2eCo
     let config_home = TempDir::new().unwrap();
     let mut cfg = config(&simulator, &config_home);
     tokio::task::spawn_blocking(move || {
-        let _config_home = config_home;
         let temp = TempDir::new().unwrap();
         let runner = temp.path().join("drawio");
         fs::write(
@@ -1562,8 +1561,23 @@ set -eu
 [ "$5" = "--page-index" ] && [ "$7" = "--output" ] &&
 [ "${10}" = "--timeout" ] && [ "${11}" = "120" ] || exit 2
 printf '%s\n' "$6" >> "$DRAWIO_EXPORT_LOG"
-if [ -n "${CONFLUENCE_E2E_DRAWIO:-}" ]; then
-    exec "$CONFLUENCE_E2E_DRAWIO" "$@"
+if [ "$HOME" != "$DRAWIO_CLI_HOME" ] || [ "$HOME" = "$DRAWIO_EXPORT_HOME" ]; then
+    echo "The Confluence CLI must use its isolated test home" >&2
+    exit 1
+fi
+# On macOS, the native exporter needs the invoking user's home to find its keychain.
+HOME="$DRAWIO_EXPORT_HOME" exec "${CONFLUENCE_E2E_DRAWIO:-$DRAWIO_FIXTURE_EXPORTER}" "$@"
+"#,
+        )
+        .unwrap();
+        let fixture_exporter = temp.path().join("drawio-fixture");
+        fs::write(
+            &fixture_exporter,
+            r#"#!/bin/sh
+set -eu
+if [ "$HOME" != "$DRAWIO_EXPORT_HOME" ]; then
+    echo "Draw.io inherited the CLI's isolated home" >&2
+    exit 1
 fi
 printf '\211PNG\r\n\032\n' > "$8"
 awk -v page="$6" '/^  <diagram / { current++ } current == page && /<mxCell/ { print }' "$9" >> "$8"
@@ -1575,9 +1589,24 @@ printf '\000\000\000\000IEND\256B\140\202' >> "$8"
         )
         .unwrap();
         fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&fixture_exporter, fs::Permissions::from_mode(0o755)).unwrap();
         let export_log = temp.path().join("exports");
         cfg.envs.extend([
             ("CONFLUENCE_DRAWIO".into(), runner.to_str().unwrap().into()),
+            (
+                "DRAWIO_CLI_HOME".into(),
+                config_home.path().to_str().unwrap().into(),
+            ),
+            (
+                "DRAWIO_FIXTURE_EXPORTER".into(),
+                fixture_exporter.to_str().unwrap().into(),
+            ),
+            (
+                "DRAWIO_EXPORT_HOME".into(),
+                env::home_dir()
+                    .and_then(|home| home.into_os_string().into_string().ok())
+                    .expect("resolve the Draw.io test process's home directory"),
+            ),
             (
                 "DRAWIO_EXPORT_LOG".into(),
                 export_log.to_str().unwrap().into(),
