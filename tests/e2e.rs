@@ -1532,6 +1532,323 @@ async fn pull_writes_the_rest_of_a_tree_when_a_page_does_not_convert() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_drawio_publishes_images_idempotently() {
+    test_drawio_publish(simulated_cloud_config).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn data_center_drawio_publishes_images_idempotently() {
+    test_drawio_publish(simulated_data_center_config).await;
+}
+
+#[cfg(unix)]
+async fn test_drawio_publish(config: fn(&ConfluenceSimulator, &TempDir) -> E2eConfig) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let simulator = ConfluenceSimulator::start().await;
+    let config_home = TempDir::new().unwrap();
+    let mut cfg = config(&simulator, &config_home);
+    tokio::task::spawn_blocking(move || {
+        let _config_home = config_home;
+        let temp = TempDir::new().unwrap();
+        let runner = temp.path().join("drawio");
+        fs::write(
+            &runner,
+            r#"#!/bin/sh
+set -eu
+[ "$1" = "--disable-update" ] && [ "$2" = "--export" ] &&
+[ "$3" = "--format" ] && [ "$4" = "png" ] &&
+[ "$5" = "--page-index" ] && [ "$7" = "--output" ] &&
+[ "${10}" = "--timeout" ] && [ "${11}" = "120" ] || exit 2
+printf '%s\n' "$6" >> "$DRAWIO_EXPORT_LOG"
+if [ -n "${CONFLUENCE_E2E_DRAWIO:-}" ]; then
+    exec "$CONFLUENCE_E2E_DRAWIO" "$@"
+fi
+printf '\211PNG\r\n\032\n' > "$8"
+awk -v page="$6" '/^  <diagram / { current++ } current == page && /<mxCell/ { print }' "$9" >> "$8"
+if [ "$6" = "1" ] && [ "${DRAWIO_DIFFERENT_EXPORT:-}" = "yes" ]; then
+    printf 'different renderer bytes' >> "$8"
+fi
+printf '\000\000\000\000IEND\256B\140\202' >> "$8"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+        let export_log = temp.path().join("exports");
+        cfg.envs.extend([
+            ("CONFLUENCE_DRAWIO".into(), runner.to_str().unwrap().into()),
+            (
+                "DRAWIO_EXPORT_LOG".into(),
+                export_log.to_str().unwrap().into(),
+            ),
+        ]);
+        let mut no_renderer = cfg.clone();
+        no_renderer.envs.push((
+            "CONFLUENCE_DRAWIO".into(),
+            temp.path().join("unavailable").to_str().unwrap().into(),
+        ));
+        let page = temp.path().join("source");
+        fs::create_dir_all(page.join("diagrams")).unwrap();
+        let path = page.to_str().unwrap();
+        let markdown = include_str!("../examples/drawio/page/index.md").replace("EXAMPLE", "TEST");
+        fs::write(page.join("index.md"), &markdown).unwrap();
+        let original = include_str!("../examples/drawio/page/diagrams/order-flow.drawio");
+        let source = page.join("diagrams/order-flow.drawio");
+        fs::write(&source, original).unwrap();
+
+        let actions = |result: &Value| {
+            list_items(result, "publish steps")
+                .iter()
+                .map(|value| string_field(value, "action").to_string())
+                .collect::<Vec<_>>()
+        };
+        let plan = cfg.run_json(&["plan", path, "--check-remote"]);
+        assert_eq!(
+            actions(&plan),
+            ["create_content", "upload_attachment", "upload_attachment"]
+        );
+        assert_eq!(fs::read_to_string(&export_log).unwrap(), "1\n2\n");
+        assert!(!page.join("attachments").exists());
+        let plan_steps = list_items(&plan, "draw.io plan");
+        let first_png = string_field(&plan_steps[1], "title");
+        let second_png = string_field(&plan_steps[2], "title");
+        assert!(first_png.ends_with("-p1.png"), "{first_png}");
+        assert!(second_png.ends_with("-p2.png"), "{second_png}");
+
+        // An upload may have reached Confluence before the response was lost.
+        simulator.corrupt_next_attachment_upload_response(first_png);
+        assert!(
+            !cfg.command()
+                .args(["apply", path])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let sidecar: Value =
+            serde_json::from_slice(&fs::read(page.join(".confluence.json")).unwrap()).unwrap();
+        let page_id = string_field(&sidecar, "content_id");
+        let fetch_attachments = || cfg.run_json(&["attachment", "list", page_id]);
+        let partial = fetch_attachments();
+        let partial_list = list_items(&partial, "partial uploads");
+        assert_eq!(partial_list.len(), 1);
+        assert_eq!(partial_list[0]["version"], 1);
+        assert_eq!(partial_list[0]["title"], first_png);
+        let mut retry = cfg.clone();
+        retry
+            .envs
+            .push(("DRAWIO_DIFFERENT_EXPORT".into(), "yes".into()));
+        let recovery = retry.run_json(&["plan", path, "--check-remote"]);
+        assert_eq!(actions(&recovery), ["update_content", "upload_attachment"]);
+        assert_eq!(
+            list_items(&recovery, "recovery plan")[1]["title"],
+            second_png
+        );
+        let fetch_page = || cfg.run_json(&["page", "get", page_id, "--show-body"]);
+        // A rejected body write must leave the uploaded PNGs available for the next apply.
+        tokio::runtime::Handle::current().block_on(simulator.reject_next_page_update());
+        let rejected = retry.command().args(["apply", path]).output().unwrap();
+        assert!(!rejected.status.success(), "{rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("simulated rejected page update"),
+            "{rejected:?}"
+        );
+        let staged = fetch_attachments();
+        assert_eq!(list_items(&staged, "staged PNGs").len(), 2);
+        let draft = fetch_page();
+        assert_eq!(first_item(&draft, "page before retry")["version"], 1);
+        assert_eq!(
+            string_field(first_item(&draft, "page before retry"), "body_storage"),
+            ""
+        );
+        assert_eq!(
+            actions(&no_renderer.run_json(&["apply", path])),
+            ["update_content"]
+        );
+        assert_eq!(fetch_attachments(), staged);
+
+        let requests = tokio::runtime::Handle::current().block_on(simulator.received_requests());
+        let body_writes = requests
+            .iter()
+            .enumerate()
+            .filter_map(|(index, req)| {
+                (req.method.as_str() == "PUT"
+                    && req
+                        .body
+                        .windows(b"<ac:image".len())
+                        .any(|bytes| bytes == b"<ac:image"))
+                .then_some(index)
+            })
+            .collect::<Vec<_>>();
+        let attachment_uploads = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, req)| {
+                req.method.as_str() == "POST" && req.url.path().ends_with("/child/attachment")
+            })
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert_eq!(attachment_uploads.len(), 2);
+        assert_eq!(body_writes.len(), 2);
+        assert!(
+            attachment_uploads
+                .iter()
+                .all(|&index| index < body_writes[0])
+        );
+        let published = fetch_page();
+        let stored = string_field(first_item(&published, "published page"), "body_storage");
+        assert!(
+            stored.contains("ac:alt=\"Checkout sends an order to fulfillment\""),
+            "{stored}"
+        );
+        assert!(
+            stored.contains(&format!("ri:filename=\"{first_png}\"")),
+            "{stored}"
+        );
+        assert!(
+            stored.contains(&format!("ri:filename=\"{second_png}\"")),
+            "{stored}"
+        );
+        assert!(!stored.contains(".drawio"), "{stored}");
+        let baseline = fetch_attachments();
+        let baseline_list = list_items(&baseline, "published PNGs");
+        assert_eq!(baseline_list.len(), 2);
+        assert!(
+            baseline_list
+                .iter()
+                .all(|item| item["version"] == 1 && item["media_type"] == "image/png")
+        );
+
+        let exports = fs::read(&export_log).unwrap();
+        assert_eq!(actions(&no_renderer.run_json(&["plan", path])), ["noop"]);
+        assert_eq!(actions(&no_renderer.run_json(&["apply", path])), ["noop"]);
+        assert_eq!(fs::read(&export_log).unwrap(), exports);
+        assert_eq!(fetch_attachments(), baseline);
+        assert_eq!(fetch_page(), published);
+
+        fs::write(&source, original.replace('\n', "\r\n")).unwrap();
+        assert_eq!(actions(&no_renderer.run_json(&["apply", path])), ["noop"]);
+
+        // A change to the source that renders the same bytes only advances the local baseline.
+        fs::write(&source, format!("<!-- Source annotation -->\n{original}")).unwrap();
+        assert_eq!(actions(&cfg.run_json(&["plan", path])), ["noop"]);
+        assert_eq!(actions(&cfg.run_json(&["apply", path])), ["noop"]);
+        assert_eq!(actions(&no_renderer.run_json(&["plan", path])), ["noop"]);
+        assert_eq!(fetch_attachments(), baseline);
+        assert_eq!(fetch_page(), published);
+
+        fs::write(
+            &source,
+            original.replace("value=\"Checkout\"", "value=\"Check out\""),
+        )
+        .unwrap();
+        assert_eq!(
+            actions(&cfg.run_json(&["plan", path])),
+            ["update_content", "upload_attachment"]
+        );
+        tokio::runtime::Handle::current()
+            .block_on(simulator.redirect_next_attachment_download(first_png, 2));
+        assert_eq!(
+            actions(&cfg.run_json(&["apply", path])),
+            ["upload_attachment", "update_content"]
+        );
+        let requests = tokio::runtime::Handle::current().block_on(simulator.received_requests());
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/attachment-unavailable")
+                .count(),
+            1,
+            "verification must encounter the temporary redirect"
+        );
+        let edited = fetch_attachments();
+        let edited_list = list_items(&edited, "updated attachments");
+        let attachment = |entries: &[Value], name| {
+            entries
+                .iter()
+                .find(|value| value["title"] == name)
+                .unwrap()
+                .clone()
+        };
+        let first = attachment(edited_list, first_png);
+        let old_first = attachment(baseline_list, first_png);
+        assert_eq!(first["id"], old_first["id"]);
+        assert_eq!(first["version"], 2);
+        assert_eq!(
+            attachment(edited_list, second_png),
+            attachment(baseline_list, second_png)
+        );
+        assert_eq!(
+            actions(&cfg.run_json(&["apply", path, "--refresh-drawio"])),
+            ["noop"]
+        );
+
+        let published_markdown = fs::read_to_string(page.join("index.md")).unwrap();
+        fs::write(
+            page.join("index.md"),
+            published_markdown.replace("#page=2", "#page=3"),
+        )
+        .unwrap();
+        let count = tokio::runtime::Handle::current().block_on(simulator.request_count());
+        let invalid = cfg.command().args(["apply", path]).output().unwrap();
+        assert!(!invalid.status.success(), "{invalid:?}");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains("diagram page 3 is out of range")
+        );
+        assert_eq!(
+            tokio::runtime::Handle::current().block_on(simulator.request_count()),
+            count
+        );
+        fs::write(page.join("index.md"), published_markdown).unwrap();
+
+        let snapshot = temp.path().join("snapshot");
+        cfg.run_json(&["pull", "page", page_id, snapshot.to_str().unwrap()]);
+        let pngs = WalkDir::new(&snapshot)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .path()
+                    .extension()
+                    .is_some_and(|extension| extension == "png")
+            })
+            .map(|entry| fs::read(entry.path()).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(pngs.len(), 2);
+        assert_ne!(
+            pngs[0], pngs[1],
+            "the selected pages produce different PNGs"
+        );
+        assert_eq!(
+            actions(&no_renderer.run_json(&["plan", snapshot.to_str().unwrap()])),
+            ["noop"]
+        );
+
+        let state = temp.path().join("publish.json");
+        let state_arg = state.to_str().unwrap();
+        assert_eq!(
+            actions(&no_renderer.run_json(&[
+                "apply",
+                path,
+                "--state-file",
+                state_arg,
+                "--init-state"
+            ])),
+            ["noop"]
+        );
+        fs::remove_file(page.join(".confluence.json")).unwrap();
+        assert_eq!(
+            actions(&no_renderer.run_json(&["plan", path, "--state-file", state_arg])),
+            ["noop"]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cloud_mermaid_round_trips_and_updates_its_attachment_in_place() {
     test_mermaid_sync(simulated_cloud_config).await;
 }

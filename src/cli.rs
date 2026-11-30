@@ -450,6 +450,9 @@ struct PlanArgs {
     /// Re-render unchanged Mermaid diagrams, for example after upgrading mmdc
     #[arg(long)]
     refresh_mermaid: bool,
+    /// Re-export unchanged draw.io diagrams, for example after upgrading draw.io Desktop
+    #[arg(long)]
+    refresh_drawio: bool,
     /// Include unified body diffs in text output
     #[arg(long)]
     diff: bool,
@@ -490,6 +493,9 @@ struct ApplyArgs {
     /// Re-render unchanged Mermaid diagrams, for example after upgrading mmdc
     #[arg(long)]
     refresh_mermaid: bool,
+    /// Re-export unchanged draw.io diagrams, for example after upgrading draw.io Desktop
+    #[arg(long)]
+    refresh_drawio: bool,
     /// Overwrite content despite remote-version drift
     #[arg(long)]
     force: bool,
@@ -1131,6 +1137,7 @@ pub async fn run() -> Result<()> {
                     allow_lossy: args.allow_lossy,
                     delete_remote: args.delete_remote,
                     refresh_mermaid: args.refresh_mermaid,
+                    refresh_drawio: args.refresh_drawio,
                     ..Default::default()
                 },
                 args.diff,
@@ -1191,6 +1198,7 @@ pub async fn run() -> Result<()> {
                     delete_remote: args.delete_remote,
                     force: args.force,
                     refresh_mermaid: args.refresh_mermaid,
+                    refresh_drawio: args.refresh_drawio,
                 },
                 args.state_file.as_deref(),
                 args.init_state,

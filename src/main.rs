@@ -1,6 +1,7 @@
 mod cli;
 mod config;
 mod credentials;
+mod drawio;
 mod markdown;
 mod mermaid;
 mod model;

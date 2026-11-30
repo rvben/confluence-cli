@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
-use wiremock::matchers::any;
+use wiremock::matchers::{any, method, path_regex};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const SPACE_ID: &str = "1";
@@ -74,8 +74,32 @@ impl ConfluenceSimulator {
             .attachment_upload_response_failure = Some(name.to_string());
     }
 
+    pub async fn redirect_next_attachment_download(&self, name: &str, version: u64) {
+        self.state.lock().unwrap().attachment_download_redirect = Some((name.to_string(), version));
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/attachment-unavailable$"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("attachment unavailable", "text/html"),
+            )
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+    }
+
     pub async fn received_requests(&self) -> Vec<Request> {
         self.server.received_requests().await.unwrap()
+    }
+
+    pub async fn reject_next_page_update(&self) {
+        Mock::given(method("PUT"))
+            .and(path_regex(r"/(?:rest/api/content|api/v2/pages)/[0-9]+$"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "message": "simulated rejected page update"
+            })))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&self.server)
+            .await;
     }
 
     pub fn fail_cloud_create_response_after(&self, successful_creates: usize) {
@@ -96,6 +120,7 @@ struct SimulatorState {
     cloud_creates_before_failed_response: Option<usize>,
     attachment_upload_failure: Option<String>,
     attachment_upload_response_failure: Option<String>,
+    attachment_download_redirect: Option<(String, u64)>,
     content: BTreeMap<String, SimulatedContent>,
     comments: BTreeMap<String, SimulatedComment>,
     attachments: BTreeMap<String, SimulatedAttachment>,
@@ -119,6 +144,7 @@ impl Default for SimulatorState {
             cloud_creates_before_failed_response: None,
             attachment_upload_failure: None,
             attachment_upload_response_failure: None,
+            attachment_download_redirect: None,
             content: BTreeMap::from([(homepage.id.clone(), homepage)]),
             comments: BTreeMap::new(),
             attachments: BTreeMap::new(),
@@ -418,16 +444,27 @@ impl Respond for SimulatorResponder {
                     .strip_prefix("/child/attachment/")
                     .and_then(|tail| tail.strip_suffix("/download"))
                 {
-                    return state
+                    let Some(attachment) = state
                         .attachments
                         .get(attachment_id)
                         .filter(|attachment| attachment.content_id == id)
-                        .map(|attachment| {
-                            ResponseTemplate::new(200)
-                                .insert_header("content-type", attachment.media_type.as_str())
-                                .set_body_bytes(attachment.bytes.clone())
+                    else {
+                        return not_found();
+                    };
+                    if state
+                        .attachment_download_redirect
+                        .as_ref()
+                        .is_some_and(|(name, version)| {
+                            attachment.title == *name && attachment.version == *version
                         })
-                        .unwrap_or_else(not_found);
+                    {
+                        state.attachment_download_redirect = None;
+                        return ResponseTemplate::new(302)
+                            .insert_header("location", "/attachment-unavailable");
+                    }
+                    return ResponseTemplate::new(200)
+                        .insert_header("content-type", attachment.media_type.as_str())
+                        .set_body_bytes(attachment.bytes.clone());
                 }
                 let Some(content) = state.content.get(id) else {
                     return not_found();

@@ -65,6 +65,10 @@ pub struct Sidecar {
     pub mermaid_rendered_sources: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mermaid_pending: Option<crate::mermaid::PendingPublish>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) drawio_sources: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) drawio_pending: Option<crate::drawio::PendingPublish>,
     /// Title as of the last pull/apply, used by plan to detect title changes.
     #[serde(default)]
     pub last_pulled_title: Option<String>,

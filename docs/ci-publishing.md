@@ -4,6 +4,8 @@ A CI publish needs the sidecars from the last successful deployment. They identi
 
 For pages authored with Mermaid fences, the [Mermaid example](../examples/mermaid/README.md) shows how to render and publish them as attachments. Install the same pinned Mermaid CLI and browser in preview and publish jobs. When upgrading the renderer, use `--refresh-mermaid` with both commands to regenerate unchanged diagrams.
 
+For Git-authored draw.io diagrams, pin draw.io Desktop and the fonts it uses in preview and publish jobs. Keep the same publish state across checkouts so unchanged diagrams can reuse the published PNG without starting draw.io. Pass `--refresh-drawio` to both commands when changing the renderer or fonts. See the [draw.io example](../examples/drawio/README.md) for executable and display setup.
+
 ## Bootstrap once
 
 1. Pull the full publishing tree from the target site. Review it, then commit the Markdown, attachments, and initial `.confluence.json` files. Keep each sidecar with its page.
@@ -49,3 +51,5 @@ An interrupted Mermaid publish can leave a PNG attached before its source block
 is written to the page. Reconcile the Markdown source and review the pulled
 attachments before initializing the replacement state file. A PNG without a
 matching image and source block is pulled as an ordinary attachment.
+
+Pull downloads published draw.io PNGs as ordinary attachments. To recover a Git-authored page, keep its `.drawio` sources and the original Markdown references when reconciling the snapshot. Remove the pulled copies of the generated PNGs from the authoring tree before applying again.

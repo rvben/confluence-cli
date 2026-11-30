@@ -30,11 +30,11 @@ use crate::markdown::{
     parse_user_placeholder_url, rewrite_outside_cdata, rewrite_outside_literal_sections,
     save_document, scan_local_documents, sha256_hex, split_target_fragment, storage_to_markdown,
 };
-use crate::mermaid;
 use crate::model::{
     AttachmentState, ContentItem, ContentKind, PlanActionKind, PlanItem, SyncPlan, UserReference,
 };
 use crate::provider::ConfluenceProvider;
+use crate::{drawio, mermaid};
 
 #[derive(Clone, Debug)]
 struct LinkTarget {
@@ -223,14 +223,14 @@ pub fn plan_path(
     show_diff: bool,
 ) -> Result<SyncPlan> {
     let docs = load_required_local_documents(root)?;
-    let mermaid = mermaid::Rendered::render(&docs, false)?;
+    let diagrams = RenderedDiagrams::render(&docs, PublishOptions::default())?;
     plan_documents(
         root,
         &docs,
         allow_lossy,
         delete_remote,
         show_diff,
-        Some(&mermaid),
+        Some(&diagrams),
     )
 }
 
@@ -240,7 +240,7 @@ fn plan_documents(
     allow_lossy: bool,
     delete_remote: bool,
     show_diff: bool,
-    mermaid: Option<&mermaid::Rendered>,
+    diagrams: Option<&RenderedDiagrams>,
 ) -> Result<SyncPlan> {
     let parent_ids = document_ids(docs);
     let link_index = LinkIndex::for_sync(docs, None);
@@ -270,9 +270,14 @@ fn plan_documents(
             if body_is_changed {
                 changes.push("body");
             } else if doc.sidecar.mermaid_pending.is_some()
-                || mermaid.is_some_and(|rendered| rendered.images_changed(doc))
+                || diagrams.is_some_and(|rendered| rendered.mermaid.images_changed(doc))
             {
                 changes.push("Mermaid images");
+            }
+            if !body_is_changed
+                && diagrams.is_some_and(|rendered| rendered.drawio.images_changed(doc))
+            {
+                changes.push("draw.io images");
             }
             if doc.sidecar.last_pulled_hash.as_deref() != Some(current_hash.as_str())
                 && doc.sidecar.storage_hash.as_deref() != Some(storage_hash.as_str())
@@ -358,15 +363,15 @@ fn plan_documents(
             }
         }
 
-        let local_attachments = attachment_hashes(doc, mermaid)?;
+        let local_attachments = attachment_hashes(doc, diagrams)?;
         let known = doc.sidecar.attachment_map.clone();
         for (file_name, hash) in &local_attachments {
             let bytes_match = known
                 .get(file_name)
                 .and_then(|attachment| attachment.sha256.as_deref())
                 == Some(hash.as_str());
-            let source_changed = mermaid
-                .and_then(|rendered| rendered.images(doc))
+            let source_changed = diagrams
+                .and_then(|rendered| rendered.mermaid.images(doc))
                 .and_then(|images| images.get(file_name))
                 .is_some_and(|image| !image.has_published_source(doc, file_name));
             if !bytes_match || source_changed {
@@ -521,6 +526,21 @@ pub(crate) struct PublishOptions {
     pub delete_remote: bool,
     pub force: bool,
     pub refresh_mermaid: bool,
+    pub refresh_drawio: bool,
+}
+
+struct RenderedDiagrams {
+    mermaid: mermaid::Rendered,
+    drawio: drawio::Rendered,
+}
+
+impl RenderedDiagrams {
+    fn render(docs: &[LocalDocument], options: PublishOptions) -> Result<Self> {
+        Ok(Self {
+            mermaid: mermaid::Rendered::render(docs, options.refresh_mermaid || options.force)?,
+            drawio: drawio::Rendered::render(docs, options.refresh_drawio || options.force)?,
+        })
+    }
 }
 
 pub(crate) async fn preview_path(
@@ -535,10 +555,10 @@ pub(crate) async fn preview_path(
         let mut state = PublishState::read_for_preview(&state_path(root, path)?)?;
         state.restore(root, &mut docs, provider)?;
     }
-    let mermaid = mermaid::Rendered::render(&docs, options.refresh_mermaid || options.force)?;
+    let mut diagrams = RenderedDiagrams::render(&docs, options)?;
     if let Some(provider) = provider {
         let links = LinkIndex::for_sync(&docs, Some(provider_site_fingerprint(provider)));
-        preflight(provider, &mut docs, &links, options, &mermaid).await?;
+        preflight(provider, &mut docs, &links, options, &mut diagrams).await?;
     }
     plan_documents(
         root,
@@ -546,7 +566,7 @@ pub(crate) async fn preview_path(
         options.allow_lossy,
         options.delete_remote,
         show_diff,
-        Some(&mermaid),
+        Some(&diagrams),
     )
 }
 
@@ -555,7 +575,7 @@ async fn preflight(
     docs: &mut [LocalDocument],
     link_index: &LinkIndex,
     options: PublishOptions,
-    mermaid: &mermaid::Rendered,
+    diagrams: &mut RenderedDiagrams,
 ) -> Result<BTreeMap<String, ContentItem>> {
     let web_path_prefix = provider.web_path_prefix();
     let parent_ids = document_ids(docs);
@@ -569,7 +589,7 @@ async fn preflight(
             web_path_prefix.as_str(),
         )?;
         publish_parent_id(doc, &parent_ids)?;
-        let attachments = attachment_hashes(doc, Some(mermaid))?;
+        let mut attachments = attachment_hashes(doc, Some(diagrams))?;
         if let Some(content_id) = doc.sidecar.content_id.clone() {
             if (mermaid::enabled(doc) || doc.sidecar.mermaid_pending.is_some())
                 && let Some(site) = &doc.sidecar.site_fingerprint
@@ -579,6 +599,19 @@ async fn preflight(
                     crate::output::ErrorKind::Conflict,
                     format!(
                         "Mermaid document {} belongs to a different Confluence site",
+                        doc.directory.display()
+                    ),
+                    "select the original Confluence profile or pull a fresh snapshot from the target site",
+                ));
+            }
+            if (diagrams.drawio.images(doc).is_some() || doc.sidecar.drawio_pending.is_some())
+                && let Some(site) = &doc.sidecar.site_fingerprint
+                && link_index.active_site.as_ref() != Some(site)
+            {
+                return Err(crate::output::typed_error_with_hint(
+                    crate::output::ErrorKind::Conflict,
+                    format!(
+                        "draw.io document {} belongs to a different Confluence site",
                         doc.directory.display()
                     ),
                     "select the original Confluence profile or pull a fresh snapshot from the target site",
@@ -600,7 +633,16 @@ async fn preflight(
                     ));
                 }
             }
-            preflight_remote_attachments(provider, doc, &content_id, &attachments, options).await?;
+            let drawio = diagrams.drawio.images_mut(doc);
+            preflight_remote_attachments(
+                provider,
+                doc,
+                &content_id,
+                &mut attachments,
+                drawio,
+                options,
+            )
+            .await?;
             preflight_remotes.insert(content_id, remote);
         } else {
             let has_space = doc.sidecar.space_key.is_some()
@@ -645,7 +687,7 @@ pub(crate) async fn apply_path(
         }
         None => None,
     };
-    let mermaid = mermaid::Rendered::render(&docs, options.refresh_mermaid || options.force)?;
+    let mut diagrams = RenderedDiagrams::render(&docs, options)?;
     docs.sort_by_key(|doc| doc.directory.components().count());
     let local_checkpoint_site = state_file.is_none().then_some(site.as_str());
     let mut link_index = LinkIndex::for_sync(&docs, Some(site.clone()));
@@ -657,7 +699,8 @@ pub(crate) async fn apply_path(
         ..
     } = options;
     let mut preflight_remotes =
-        preflight(provider, &mut docs, &link_index, options, &mermaid).await?;
+        preflight(provider, &mut docs, &link_index, options, &mut diagrams).await?;
+    let mermaid = &diagrams.mermaid;
 
     if let (Some(path), Some(state)) = (&state_file, &mut state) {
         state.capture(root, &docs);
@@ -685,7 +728,8 @@ pub(crate) async fn apply_path(
         let title = doc.frontmatter.title.clone();
 
         let is_new = doc.sidecar.content_id.is_none();
-        let defer_body = is_new && mermaid.images(doc).is_some();
+        let defer_body =
+            is_new && (mermaid.images(doc).is_some() || diagrams.drawio.images(doc).is_some());
         let mut content = if let Some(content_id) = doc.sidecar.content_id.clone() {
             preflight_remotes.remove(&content_id).ok_or_else(|| {
                 crate::output::typed_error(
@@ -748,7 +792,9 @@ pub(crate) async fn apply_path(
                 doc.sidecar.site_fingerprint = Some(site.to_string());
                 doc.sidecar.remote_version = created.version;
                 doc.sidecar.remote_parent_id = created.parent_id.clone();
-                doc.sidecar.mermaid_pending = Some(mermaid.pending_publish(doc, None));
+                if mermaid.images(doc).is_some() {
+                    doc.sidecar.mermaid_pending = Some(mermaid.pending_publish(doc, None));
+                }
                 save_document(doc).map_err(|error| partial_apply_error(error, &applied))?;
             }
             created
@@ -761,7 +807,19 @@ pub(crate) async fn apply_path(
             provider,
             doc,
             &content.id,
-            &mermaid,
+            mermaid,
+            local_checkpoint_site,
+            force,
+            &mut applied,
+        )
+        .await
+        .map_err(|error| partial_apply_error(error, &applied))?;
+        let drawio_images_changed = diagrams.drawio.images_changed(doc);
+        let fresh_drawio_uploads = upload_drawio_images(
+            provider,
+            doc,
+            &content.id,
+            &diagrams.drawio,
             local_checkpoint_site,
             force,
             &mut applied,
@@ -774,6 +832,7 @@ pub(crate) async fn apply_path(
                     || doc.sidecar.remote_parent_id != derived_parent_id
                     || images_uploaded
                     || images_changed
+                    || drawio_images_changed
                     || doc.sidecar.mermaid_pending.is_some()
                     || metadata_needs_update(doc, &content)));
         if needs_update {
@@ -823,7 +882,8 @@ pub(crate) async fn apply_path(
             doc,
             &content.id,
             delete_remote,
-            &mermaid,
+            &diagrams,
+            &fresh_drawio_uploads,
             &mut applied,
         )
         .await
@@ -832,6 +892,14 @@ pub(crate) async fn apply_path(
         doc.sidecar.mermaid_attachments = mermaid.names(doc);
         doc.sidecar.mermaid_rendered_sources = mermaid.sources(doc);
         doc.sidecar.mermaid_pending = None;
+        doc.sidecar.drawio_sources.retain(|name, _| {
+            doc.sidecar.attachment_map.contains_key(name)
+                && !doc.directory.join("attachments").join(name).exists()
+        });
+        doc.sidecar
+            .drawio_sources
+            .extend(diagrams.drawio.sources(doc));
+        doc.sidecar.drawio_pending = None;
         doc.sidecar.provider = Some(provider.kind());
         doc.sidecar.web_path_prefix = Some(web_path_prefix.clone());
         doc.sidecar.space_key = content.space_key.clone().or(space_key);
@@ -960,7 +1028,8 @@ async fn preflight_remote_attachments(
     provider: &dyn ConfluenceProvider,
     doc: &mut LocalDocument,
     content_id: &str,
-    local: &BTreeMap<String, String>,
+    local: &mut BTreeMap<String, String>,
+    mut drawio: Option<&mut BTreeMap<String, drawio::Image>>,
     options: PublishOptions,
 ) -> Result<()> {
     if options.force
@@ -969,6 +1038,7 @@ async fn preflight_remote_attachments(
             .mermaid_pending
             .as_ref()
             .is_none_or(|pending| pending.upload.is_none())
+        && doc.sidecar.drawio_pending.is_none()
     {
         return Ok(());
     }
@@ -1006,6 +1076,33 @@ async fn preflight_remote_attachments(
         }
     }
 
+    if let Some(pending) = doc.sidecar.drawio_pending.as_mut()
+        && let Some(upload) = pending.upload.take()
+        && let Some(current) = remote_by_title.get(upload.name.as_str())
+    {
+        let bytes = provider
+            .download_attachment(content_id, &current.id)
+            .await?;
+        let hash = sha256_hex(&bytes);
+        if hash == upload.hash
+            && drawio::source_hash_from_comment(current.comment.as_deref(), &hash)
+                == Some(upload.source_hash.as_str())
+        {
+            record_drawio_upload(doc, current, &upload);
+            if !options.refresh_drawio
+                && !options.force
+                && let Some(image) = drawio
+                    .as_mut()
+                    .and_then(|images| images.get_mut(&upload.name))
+                && image.source_hash == upload.source_hash
+            {
+                image.path = None;
+                image.hash.clone_from(&hash);
+                local.insert(upload.name, hash);
+            }
+        }
+    }
+
     if options.force {
         return Ok(());
     }
@@ -1025,6 +1122,36 @@ async fn preflight_remote_attachments(
         if attachment_bytes_conflict(previous.sha256.as_deref(), local_hash, &remote_hash) {
             return Err(remote_attachment_drift_error(doc, content_id, title));
         }
+    }
+
+    for (name, image) in drawio.into_iter().flatten() {
+        let Some(current) = remote_by_title.get(name.as_str()) else {
+            continue;
+        };
+        if doc.sidecar.drawio_sources.contains_key(name) {
+            continue;
+        }
+        let bytes = provider
+            .download_attachment(content_id, &current.id)
+            .await?;
+        let hash = sha256_hex(&bytes);
+        let Some(source_hash) = drawio::source_hash_from_comment(current.comment.as_deref(), &hash)
+        else {
+            return Err(remote_attachment_drift_error(doc, content_id, name));
+        };
+        let matches_baseline = doc
+            .sidecar
+            .attachment_map
+            .get(name)
+            .and_then(|entry| entry.sha256.as_ref())
+            == Some(&hash);
+        let matches_attempt = image.hash == hash && image.source_hash == source_hash;
+        if !matches_baseline && !matches_attempt {
+            return Err(remote_attachment_drift_error(doc, content_id, name));
+        }
+        doc.sidecar
+            .drawio_sources
+            .insert(name.clone(), source_hash.to_string());
     }
 
     if mermaid::enabled(doc) {
@@ -1426,6 +1553,19 @@ fn validate_pull_destination(root: &Path, force: bool) -> Result<Vec<LocalDocume
             }
         }
         return Ok(docs);
+    }
+
+    for doc in &docs {
+        if !drawio::references(&doc.body_markdown, doc)?.is_empty() {
+            return Err(crate::output::typed_error_with_hint(
+                crate::output::ErrorKind::Conflict,
+                format!(
+                    "pull destination contains draw.io authoring references in {}",
+                    doc.markdown_path.display()
+                ),
+                "pull into a separate directory; replacing this snapshot would overwrite the Markdown draw.io references",
+            ));
+        }
     }
 
     // Missing pulled attachments are local changes even when a normal plan would
@@ -1850,6 +1990,8 @@ impl PulledItem<'_> {
             mermaid_attachments: self.mermaid_attachments.clone(),
             mermaid_rendered_sources: self.mermaid_rendered_sources.clone(),
             mermaid_pending: None,
+            drawio_sources: BTreeMap::new(),
+            drawio_pending: None,
             last_pulled_title: Some(item.title.clone()),
             last_pulled_labels: item.labels.clone(),
             last_pulled_status: Some(item.status.clone()),
@@ -2450,10 +2592,11 @@ fn render_storage_of_body(
     let rewritten_markdown =
         rewrite_macro_page_references(&doc.body_markdown, &doc.directory, &resolver);
     resolver.check()?;
+    let projected = drawio::project(&rewritten_markdown, doc)?;
     let projected = if mermaid::enabled(doc) {
-        crate::markdown::project_mermaid(&rewritten_markdown, doc)?
+        crate::markdown::project_mermaid(&projected, doc)?
     } else {
-        Cow::Borrowed(rewritten_markdown.as_str())
+        projected
     };
     let converted =
         crate::markdown::markdown_to_storage_in_file(&projected, allow_lossy, lines_before)?;
@@ -2479,10 +2622,11 @@ fn unvalidated_storage_of_body(
     let rewritten_markdown =
         rewrite_macro_page_references(&doc.body_markdown, &doc.directory, &resolver);
     resolver.check()?;
+    let projected = drawio::project(&rewritten_markdown, doc)?;
     let projected = if mermaid::enabled(doc) {
-        crate::markdown::project_mermaid(&rewritten_markdown, doc)?
+        crate::markdown::project_mermaid(&projected, doc)?
     } else {
-        Cow::Borrowed(rewritten_markdown.as_str())
+        projected
     };
     let converted = crate::markdown::render_markdown_storage(&projected, false)?;
     let storage = rewrite_local_links_to_remote(
@@ -3139,20 +3283,40 @@ struct InlineLink {
 /// an escape or a character reference is not what it reads as, and a link
 /// with one is left out.
 fn inline_links(markdown: &str) -> Vec<InlineLink> {
-    use pulldown_cmark::{Event, LinkType, Tag, TagEnd};
+    let mut links = markdown_links(markdown)
+        .into_iter()
+        .filter_map(|link| {
+            if link.link_type != pulldown_cmark::LinkType::Inline {
+                return None;
+            }
+            let destination =
+                written_destination(markdown, &link.range, link.label_end, &link.target)?;
+            Some(InlineLink {
+                range: link.range,
+                destination,
+            })
+        })
+        .collect::<Vec<_>>();
+    links.sort_by_key(|link| link.destination.start);
+    links
+}
 
-    struct Open<'a> {
-        range: std::ops::Range<usize>,
-        /// Where the label read so far ends.
-        label_end: usize,
-        destination: Option<pulldown_cmark::CowStr<'a>>,
-    }
+struct MarkdownLink<'a> {
+    range: std::ops::Range<usize>,
+    label_end: usize,
+    link_type: pulldown_cmark::LinkType,
+    target: pulldown_cmark::CowStr<'a>,
+    title: pulldown_cmark::CowStr<'a>,
+    image: bool,
+}
 
+fn markdown_links(markdown: &str) -> Vec<MarkdownLink<'_>> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
     let blocks = crate::markdown::block_markdown(markdown);
     let mut raw = raw_markup_ranges(markdown);
     raw.extend(blocks.iter().map(|block| block.range.clone()));
     let mut links = Vec::new();
-    let mut open: Vec<Open<'_>> = Vec::new();
+    let mut open: Vec<MarkdownLink<'_>> = Vec::new();
     for (event, range) in
         pulldown_cmark::Parser::new_ext(markdown, crate::markdown::markdown_options())
             .into_offset_iter()
@@ -3161,38 +3325,39 @@ fn inline_links(markdown: &str) -> Vec<InlineLink> {
             Event::Start(Tag::Link {
                 link_type,
                 dest_url,
+                title,
                 ..
-            }) => open.push(Open {
+            }) => open.push(MarkdownLink {
                 label_end: range.start + "[".len(),
                 range,
-                destination: (link_type == LinkType::Inline).then_some(dest_url),
+                link_type,
+                target: dest_url,
+                title,
+                image: false,
             }),
             Event::Start(Tag::Image {
                 link_type,
                 dest_url,
+                title,
                 ..
-            }) => open.push(Open {
+            }) => open.push(MarkdownLink {
                 label_end: range.start + "![".len(),
                 range,
-                destination: (link_type == LinkType::Inline).then_some(dest_url),
+                link_type,
+                target: dest_url,
+                title,
+                image: true,
             }),
             Event::End(TagEnd::Link | TagEnd::Image) => {
                 let Some(link) = open.pop() else { continue };
                 if let Some(outer) = open.last_mut() {
                     outer.label_end = outer.label_end.max(link.range.end);
                 }
-                let destination = link.destination.as_deref().and_then(|destination| {
-                    written_destination(markdown, &link.range, link.label_end, destination)
-                });
-                if let Some(destination) = destination
-                    && !raw
-                        .iter()
-                        .any(|raw| raw.start < link.range.end && link.range.start < raw.end)
+                if !raw
+                    .iter()
+                    .any(|raw| raw.start < link.range.end && link.range.start < raw.end)
                 {
-                    links.push(InlineLink {
-                        range: link.range,
-                        destination,
-                    });
+                    links.push(link);
                 }
             }
             _ => {
@@ -3204,17 +3369,45 @@ fn inline_links(markdown: &str) -> Vec<InlineLink> {
     }
     for body in blocks.iter().flat_map(|block| &block.bodies) {
         links.extend(
-            inline_links(&markdown[body.clone()])
+            markdown_links(&markdown[body.clone()])
                 .into_iter()
-                .map(|link| InlineLink {
+                .map(|link| MarkdownLink {
                     range: body.start + link.range.start..body.start + link.range.end,
-                    destination: body.start + link.destination.start
-                        ..body.start + link.destination.end,
+                    label_end: body.start + link.label_end,
+                    ..link
                 }),
         );
     }
-    links.sort_by_key(|link| link.destination.start);
     links
+}
+
+pub(crate) struct MarkdownImage<'a> {
+    pub suffix: std::ops::Range<usize>,
+    pub destination: Option<std::ops::Range<usize>>,
+    pub target: pulldown_cmark::CowStr<'a>,
+    pub title: pulldown_cmark::CowStr<'a>,
+}
+
+pub(crate) fn markdown_images(markdown: &str) -> Vec<MarkdownImage<'_>> {
+    let mut images = markdown_links(markdown)
+        .into_iter()
+        .filter(|link| link.image)
+        .map(|link| {
+            let destination = if link.link_type == pulldown_cmark::LinkType::Inline {
+                written_destination(markdown, &link.range, link.label_end, &link.target)
+            } else {
+                None
+            };
+            MarkdownImage {
+                suffix: link.label_end..link.range.end,
+                destination,
+                target: link.target,
+                title: link.title,
+            }
+        })
+        .collect::<Vec<_>>();
+    images.sort_by_key(|image| image.suffix.start);
+    images
 }
 
 /// Where an inline link writes its destination, given where its label ends
@@ -3768,14 +3961,24 @@ fn escape_xml_attr(value: &str) -> String {
 
 fn attachment_hashes(
     doc: &LocalDocument,
-    rendered: Option<&mermaid::Rendered>,
+    rendered: Option<&RenderedDiagrams>,
 ) -> Result<BTreeMap<String, String>> {
     let mut hashes = local_attachment_hashes(&doc.directory)?;
+    if let Some(images) = rendered.and_then(|rendered| rendered.drawio.images(doc)) {
+        for (name, image) in images {
+            anyhow::ensure!(
+                !hashes.contains_key(name),
+                "{}: attachment {name} conflicts with a generated draw.io image",
+                doc.markdown_path.display()
+            );
+            hashes.insert(name.clone(), image.hash.clone());
+        }
+    }
     if !mermaid::enabled(doc) {
         return Ok(hashes);
     }
     if let Some(rendered) = rendered {
-        if let Some(images) = rendered.images(doc) {
+        if let Some(images) = rendered.mermaid.images(doc) {
             for (name, image) in images {
                 ensure_mermaid_name_available(doc, &hashes, name)?;
                 hashes.insert(name.clone(), image.hash.clone());
@@ -3953,18 +4156,111 @@ async fn upload_sync_attachment(
     Ok(uploaded)
 }
 
+async fn upload_drawio_images(
+    provider: &dyn ConfluenceProvider,
+    doc: &mut LocalDocument,
+    content_id: &str,
+    drawio: &drawio::Rendered,
+    checkpoint_site: Option<&str>,
+    force: bool,
+    applied: &mut SyncPlan,
+) -> Result<BTreeSet<String>> {
+    let mut uploaded_names = BTreeSet::new();
+    let mut staged = drawio
+        .images(doc)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, image)| Some((name, image, image.path.as_deref()?)))
+        .peekable();
+    if staged.peek().is_none() {
+        return Ok(uploaded_names);
+    }
+    let remote = provider.list_attachments(content_id).await?;
+    for (name, image, source) in staged {
+        if let Some(current) = remote.iter().find(|item| item.title == *name) {
+            let hash = sha256_hex(
+                &provider
+                    .download_attachment(content_id, &current.id)
+                    .await?,
+            );
+            let owned = doc.sidecar.drawio_sources.contains_key(name);
+            let same_upload = current.comment.as_deref() == Some(image.comment().as_str());
+            if hash == image.hash && (owned || same_upload || force) {
+                continue;
+            }
+            if !force
+                && (!owned
+                    || doc
+                        .sidecar
+                        .attachment_map
+                        .get(name)
+                        .and_then(|entry| entry.sha256.as_deref())
+                        != Some(hash.as_str()))
+            {
+                return Err(remote_attachment_drift_error(doc, content_id, name));
+            }
+        }
+        let pending = image.pending_upload(name);
+        if let Some(site) = checkpoint_site {
+            doc.sidecar.site_fingerprint = Some(site.to_string());
+            doc.sidecar.drawio_pending = Some(drawio::PendingPublish {
+                upload: Some(pending.clone()),
+            });
+            crate::markdown::save_sidecar(doc)?;
+        }
+        let uploaded = upload_sync_attachment(
+            provider,
+            doc,
+            content_id,
+            name,
+            source,
+            &image.comment(),
+            applied,
+        )
+        .await?;
+        uploaded_names.insert(name.clone());
+        if checkpoint_site.is_some() {
+            doc.sidecar.drawio_pending = Some(drawio::PendingPublish::default());
+            record_drawio_upload(doc, &uploaded, &pending);
+            crate::markdown::save_sidecar(doc)?;
+        }
+    }
+    Ok(uploaded_names)
+}
+
+fn record_drawio_upload(
+    doc: &mut LocalDocument,
+    attachment: &crate::model::AttachmentInfo,
+    upload: &drawio::PendingUpload,
+) {
+    doc.sidecar.attachment_map.insert(
+        upload.name.clone(),
+        AttachmentState {
+            id: attachment.id.clone(),
+            file_name: upload.name.clone(),
+            remote_version: attachment.version,
+            media_type: attachment.media_type.clone(),
+            sha256: Some(upload.hash.clone()),
+        },
+    );
+    doc.sidecar
+        .drawio_sources
+        .insert(upload.name.clone(), upload.source_hash.clone());
+}
+
 async fn sync_attachments(
     provider: &dyn ConfluenceProvider,
     doc: &mut LocalDocument,
     content_id: &str,
     delete_remote: bool,
-    mermaid: &mermaid::Rendered,
+    diagrams: &RenderedDiagrams,
+    fresh_drawio_uploads: &BTreeSet<String>,
     applied: &mut SyncPlan,
 ) -> Result<()> {
     let attachments_dir = doc.directory.join("attachments");
     fs::create_dir_all(&attachments_dir)
         .with_context(|| format!("failed to create {}", attachments_dir.display()))?;
-    let local_hashes = attachment_hashes(doc, Some(mermaid))?;
+    let local_hashes = attachment_hashes(doc, Some(diagrams))?;
     let current_remote = provider.list_attachments(content_id).await?;
 
     for (file_name, hash) in &local_hashes {
@@ -3972,20 +4268,29 @@ async fn sync_attachments(
             .iter()
             .find(|attachment| attachment.title == *file_name);
         let remote_hash = if let Some(attachment) = current {
-            Some(sha256_hex(
-                &provider
-                    .download_attachment(content_id, &attachment.id)
-                    .await?,
-            ))
+            Some(
+                sync_attachment_hash(
+                    provider,
+                    content_id,
+                    attachment,
+                    fresh_drawio_uploads.contains(file_name),
+                )
+                .await?,
+            )
         } else {
             None
         };
         if remote_hash.as_deref() != Some(hash.as_str()) {
             // Generated images have already been uploaded before the body
             // write. A mismatch means the remote attachment changed since.
-            if mermaid
+            if diagrams
+                .mermaid
                 .images(doc)
                 .is_some_and(|images| images.contains_key(file_name))
+                || diagrams
+                    .drawio
+                    .images(doc)
+                    .is_some_and(|images| images.contains_key(file_name))
             {
                 return Err(remote_attachment_drift_error(doc, content_id, file_name));
             }
@@ -4025,9 +4330,16 @@ async fn sync_attachments(
     let mut attachment_map = BTreeMap::new();
     for attachment in refreshed {
         let file_name = safe_attachment_file_name(&attachment.title)?;
-        let remote_bytes = provider
-            .download_attachment(content_id, &attachment.id)
-            .await?;
+        let fresh_drawio_upload = fresh_drawio_uploads.contains(&attachment.title);
+        let hash =
+            sync_attachment_hash(provider, content_id, &attachment, fresh_drawio_upload).await?;
+        if fresh_drawio_upload && local_hashes.get(&attachment.title) != Some(&hash) {
+            return Err(remote_attachment_drift_error(
+                doc,
+                content_id,
+                &attachment.title,
+            ));
+        }
         attachment_map.insert(
             attachment.title.clone(),
             AttachmentState {
@@ -4035,12 +4347,42 @@ async fn sync_attachments(
                 file_name: file_name.to_string(),
                 remote_version: attachment.version,
                 media_type: attachment.media_type,
-                sha256: Some(sha256_hex(&remote_bytes)),
+                sha256: Some(hash),
             },
         );
     }
     doc.sidecar.attachment_map = attachment_map;
     Ok(())
+}
+
+async fn sync_attachment_hash(
+    provider: &dyn ConfluenceProvider,
+    content_id: &str,
+    attachment: &crate::model::AttachmentInfo,
+    fresh_drawio_upload: bool,
+) -> Result<String> {
+    let bytes = provider
+        .download_attachment(content_id, &attachment.id)
+        .await?;
+    if !fresh_drawio_upload || drawio::is_complete_png(&bytes) {
+        return Ok(sha256_hex(bytes));
+    }
+
+    // Data Center can briefly redirect a just-uploaded attachment to a non-PNG response.
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    let bytes = provider
+        .download_attachment(content_id, &attachment.id)
+        .await?;
+    if !drawio::is_complete_png(&bytes) {
+        return Err(crate::output::typed_error(
+            crate::output::ErrorKind::Api,
+            format!(
+                "could not verify draw.io attachment `{}` on content {content_id}: Confluence did not return a complete PNG",
+                attachment.title
+            ),
+        ));
+    }
+    Ok(sha256_hex(bytes))
 }
 
 #[cfg(test)]

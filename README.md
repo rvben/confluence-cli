@@ -244,6 +244,10 @@ Put screenshots and photos in the page's `attachments/` folder and reference the
 
 Use top-level `mermaid` fences and set `confluence-cli.render-mermaid: true` in the page's front matter `properties`. With `mmdc` on your PATH, `plan` previews the generated attachments and `apply` publishes them as images. Each image has a collapsed source block so `pull` can restore the original fence. The [Mermaid example](examples/mermaid/README.md) shows the full workflow.
 
+### draw.io diagrams
+
+Keep `.drawio` sources in Git and publish them as inline PNGs without a Confluence app. Set `confluence-cli.render-drawio: true` in the page's front matter `properties` and use an inline Markdown image such as `![Order flow](diagrams/order-flow.drawio#page=2)`. The [draw.io example](examples/drawio/README.md) covers renderer setup, repeat publishing, and multi-page diagrams.
+
 ### Plan
 
 ```bash
