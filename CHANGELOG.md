@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.1.47](https://github.com/rvben/confluence-cli/compare/v0.1.46...v0.1.47) - 2026-11-30
+
+### Added
+
+- publish Draw.io diagrams from Markdown ([a04e1bc](https://github.com/rvben/confluence-cli/commit/a04e1bcd056fdfb8030b28a589e5ac99bc0425be))
+
 ## [0.1.46](https://github.com/rvben/confluence-cli/compare/v0.1.45...v0.1.46) - 2026-11-26
 
 ### Added
