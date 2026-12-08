@@ -434,7 +434,7 @@ mod tests {
         use std::sync::mpsc;
 
         let mut child = export_command("/bin/sh")
-            .args(["-c", "/bin/sleep 10 & printf 'ready\\n'; wait"])
+            .args(["-c", "sleep 10 & printf 'ready\\n'; wait"])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();

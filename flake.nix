@@ -47,6 +47,7 @@
                 ./LICENSE
                 ./assets
                 ./docs
+                ./examples
                 ./skills
                 ./src
                 ./tests

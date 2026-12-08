@@ -1902,18 +1902,26 @@ async fn with_mermaid_simulator(
         let _config_home = config_home;
         let temp = TempDir::new().unwrap();
         let renderer = temp.path().join("mmdc");
+        // The renderer runs with only its own directory on PATH, so it calls
+        // the tools this process resolves, wherever the platform keeps them.
+        let grep = host_tool("grep");
+        let awk = host_tool("awk");
         fs::write(
             &renderer,
-            r#"#!/bin/sh
+            format!(
+                r#"#!/bin/sh
 set -eu
 [ "$1" = "-i" ] && [ "$3" = "-o" ] || exit 2
-if /usr/bin/grep -q 'render-error' "$2"; then
+if '{grep}' -q 'render-error' "$2"; then
     echo "invalid Mermaid" >&2
     exit 1
 fi
 printf '\211PNG\r\n\032\n' > "$4"
-/usr/bin/awk '!/^[[:space:]]*%%/' "$2" >> "$4"
+'{awk}' '!/^[[:space:]]*%%/' "$2" >> "$4"
 "#,
+                grep = grep.display(),
+                awk = awk.display(),
+            ),
         )
         .unwrap();
         fs::set_permissions(&renderer, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1924,6 +1932,16 @@ printf '\211PNG\r\n\032\n' > "$4"
     })
     .await
     .unwrap();
+}
+
+/// The first executable named `name` on this process's PATH.
+#[cfg(unix)]
+fn host_tool(name: &str) -> PathBuf {
+    let path = env::var_os("PATH").expect("PATH is set");
+    env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| panic!("{name} is not on PATH"))
 }
 
 #[cfg(unix)]
