@@ -103,11 +103,11 @@ jobs:
         if: >-
           (github.event_name == 'schedule' && github.event.schedule == '17 4 * * 1-6') ||
           (github.event_name == 'workflow_dispatch' && inputs.suite == 'canary')
-        run: cargo test --locked --test e2e e2e_cli_canary -- --ignored --exact
+        run: make test-cloud-canary
 
       - name: Run complete Cloud lifecycle
         timeout-minutes: 30
         if: >-
           (github.event_name == 'schedule' && github.event.schedule == '43 4 * * 0') ||
           (github.event_name == 'workflow_dispatch' && inputs.suite == 'full')
-        run: cargo test --locked --test e2e e2e_cli_lifecycle -- --ignored --exact
+        run: make test-cloud-lifecycle
