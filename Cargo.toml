@@ -58,7 +58,7 @@ serde_yaml = "0.9.34"
 sha2 = "0.10.9"
 similar = "2"
 slug = "0.1.6"
-tokio = { version = "1.54.2", features = ["fs", "macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.55.0", features = ["fs", "macros", "rt-multi-thread", "time"] }
 tempfile = "3.27.0"
 url = "2.5.9"
 urlencoding = "2.1.3"
